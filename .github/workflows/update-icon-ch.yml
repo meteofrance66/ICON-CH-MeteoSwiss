@@ -1,0 +1,94 @@
+name: Mise à jour ICON-CH1 / ICON-CH2 (MeteoSwiss)
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Reconstruire même si ce calcul est déjà publié
+        type: boolean
+        default: false
+  schedule:
+    # ICON-CH1 : un calcul toutes les 3 h ; ICON-CH2 : toutes les 6 h. MeteoSwiss ne garde que 24 h de calculs.
+    # Les fichiers arrivent environ 2 h après l'heure du calcul.
+    - cron: "20 2,5,8,11,14,17,20,23 * * *"
+permissions:
+  contents: write
+concurrency:
+  group: update-icon-ch-data
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        model: [ch1, ch2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Installer les outils GRIB
+        run: python -m pip install -r requirements.txt
+      - name: Vérifier les calculs météo
+        run: python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Construire les prévisions MeteoSwiss
+        env:
+          FORCE: ${{ inputs.force }}
+          REPOSITORY: ${{ github.repository }}
+          MODEL: ${{ matrix.model }}
+        run: |
+          args=()
+          if [ "$FORCE" = 'true' ]; then args+=(--force); fi
+          set -o pipefail
+          for attempt in 1 2 3; do
+            if python scripts/update_icon_ch.py --model "$MODEL" --repository "$REPOSITORY" "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/tentative.log"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ] || ! grep -qiE 'RemoteDisconnected|Connection(Error|Reset|refused| aborted)|IncompleteRead|ReadTimeout|ConnectTimeout|ProtocolError|Max retries exceeded|Temporary failure in name resolution|SSLError|HTTP ?(Error)?:? ?(429|500|502|503|504)|timed out|Read timed' "$RUNNER_TEMP/tentative.log"; then
+              echo "::error::Échec (tentative $attempt)"
+              exit 1
+            fi
+            echo "Erreur réseau passagère (tentative $attempt), nouvelle tentative dans 90 s"
+            sleep 90
+          done
+      - name: Publier la branche data
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          MODEL: ${{ matrix.model }}
+        run: |
+          source_dir="$PWD/build/$MODEL"
+          if [ ! -f "$source_dir/index.json" ]; then
+            echo 'Le dernier calcul complet est déjà publié.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from update_icon_ch import validate_product, MODELES
+          validate_product(Path('build') / os.environ['MODEL'], MODELES[os.environ['MODEL']]['heures'] + 1)
+          PY
+          branch="data-$MODEL"
+          publish_dir="$(mktemp -d)"
+          git -C "$publish_dir" init -b "$branch"
+          git -C "$publish_dir" remote add origin "https://github.com/$REPOSITORY.git"
+          git -C "$publish_dir" config credential.helper "!f() { if [ \"\$1\" = get ]; then echo username=x-access-token; echo password=\$GH_TOKEN; fi; }; f"
+          git -C "$publish_dir" config user.name 'github-actions[bot]'
+          git -C "$publish_dir" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          cp -a "$source_dir/." "$publish_dir/"
+          touch "$publish_dir/.nojekyll"
+          # Commit sans parent (branche orpheline) : la branche ne garde qu'une seule publication.
+          git -C "$publish_dir" add --all
+          git -C "$publish_dir" commit -m "Prévisions $MODEL $(date -u +'%Y-%m-%d %H:%M UTC')"
+          for attempt in 1 2 3 4; do
+            if git -C "$publish_dir" push --force origin "HEAD:$branch"; then
+              echo "Prévisions publiées dans https://github.com/$REPOSITORY/tree/$branch" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep $((attempt * 20))
+          done
+          exit 1
