@@ -6,7 +6,7 @@ Seul le membre de contrôle (« ctrl ») est lu. Grille native icosaédrique ; d
 Les départements dont toutes les communes ne sont pas dans le domaine sont écartés (pas de fichier : le modèle n'est pas proposé).
 """
 from __future__ import annotations
-import argparse, concurrent.futures, json, re, tempfile, threading, time, urllib.error, urllib.request
+import argparse, concurrent.futures, gzip, json, re, struct, tempfile, threading, time, urllib.error, urllib.request
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,7 +15,7 @@ from scipy.spatial import cKDTree
 import schema_v3 as schema
 
 STAC = 'https://data.geo.admin.ch/api/stac/v1'
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 LOCK = threading.Lock()
 # Distance maximale (km) entre une commune et le point de grille le plus proche : au-delà, la commune est hors du domaine.
 DISTANCE_MAX_KM = 5.0
@@ -28,6 +28,13 @@ MODELES = {
 CHAMPS = ('t_2m', 'td_2m', 'u_10m', 'v_10m', 'vmax_10m', 'tot_prec', 'snow_gsp', 'cape_ml', 'clct', 'clcl', 'clcm', 'clch', 'ps', 'pmsl')
 CUMULS = ('tot_prec', 'snow_gsp')
 UNAVAILABLE = ['visibility_km', 'reflectivity_dbz', 'graupel_mm', 'lightning_score', 'hail_risk_code', 'convective_precipitation_mm', 'storm_type_code']
+
+# Carte du vent en mer (app.alertes-meteo.com/meteo-cotier) : grille régulière Web Mercator sur le golfe du Lion et la côte provençale,
+# au format des grilles d'AROME (en-tête HKV1, uint16, 65535 = hors domaine). Le sud du cadre suit la limite du domaine ICON-CH (42,08 °N).
+CARTE = {'south': 42.1, 'west': 1.8, 'north': 44.0, 'east': 7.8}
+PAS_CARTE = {'ch1': 0.015, 'ch2': 0.025}
+# Couche -> (minimum, maximum) du codage ; vent en km/h, pression en hPa.
+CARTE_COUCHES = {'vent': (0.0, 150.0), 'rafales': (0.0, 200.0), 'vent_u': (-150.0, 150.0), 'vent_v': (-150.0, 150.0), 'pression': (950.0, 1050.0)}
 
 
 def download(url, timeout=90):
@@ -145,6 +152,56 @@ def xyz(lat, lon):
     return np.column_stack((np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)))
 
 
+def merc_y(lat):
+    return np.log(np.tan(np.pi / 4 + np.deg2rad(lat) / 2))
+
+
+def map_grid(lat, lon, pas, resolution_km):
+    """Cellules de la carte (ligne 0 = nord) -> point de grille ICON-CH le plus proche ; cellule hors domaine si aucun point à moins de 1,5 maille."""
+    b = CARTE
+    y_n, y_s = merc_y(b['north']), merc_y(b['south'])
+    w = int(round((b['east'] - b['west']) / pas))
+    h = int(round((y_n - y_s) / np.deg2rad(pas)))
+    lons = b['west'] + (np.arange(w) + 0.5) * (b['east'] - b['west']) / w
+    lats = np.rad2deg(2 * np.arctan(np.exp(y_n - (np.arange(h) + 0.5) * (y_n - y_s) / h)) - np.pi / 2)
+    la, lo = np.meshgrid(lats, lons, indexing='ij')
+    proches = np.flatnonzero((lat > b['south'] - 0.3) & (lat < b['north'] + 0.3) & (lon > b['west'] - 0.3) & (lon < b['east'] + 0.3))
+    if not len(proches):
+        raise ValueError('Cadre de la carte hors du domaine ICON-CH')
+    distance, k = cKDTree(xyz(lat[proches], lon[proches])).query(xyz(la.ravel(), lo.ravel()))
+    return w, h, proches[k], distance * 6371 <= 1.5 * resolution_km
+
+
+def encode_probe(values, w, h, lo, hi):
+    """Grille HKV1 gzip (comme AROME) : largeur, hauteur, min, max (float32) puis uint16 ligne par ligne depuis le nord ; 65535 = absent."""
+    raw = np.full(w * h, 65535, dtype='<u2')
+    ok = np.isfinite(values)
+    raw[ok] = np.round((np.clip(values[ok], lo, hi) - lo) / (hi - lo) * 65534).astype('<u2')
+    return gzip.compress(b'HKV1' + struct.pack('<HHff', w, h, lo, hi) + raw.tobytes(), mtime=0)
+
+
+def write_maps(output, cfg, run_date, generated, w, h, inside, fields):
+    """maps/index.json + maps/values/<couche>/<échéance>.hkv.gz ; `fields` : u_10m, v_10m, vmax_10m (m/s), pmsl (Pa), échéance × cellule dans le domaine."""
+    root = Path(output) / 'maps'
+    steps = []
+    for lead in range(1, fields['u_10m'].shape[0]):
+        u, v = fields['u_10m'][lead] * 3.6, fields['v_10m'][lead] * 3.6
+        couches = {'vent': np.hypot(u, v), 'rafales': fields['vmax_10m'][lead] * 3.6, 'vent_u': u, 'vent_v': v, 'pression': fields['pmsl'][lead] / 100}
+        probes = {}
+        for nom, valeurs in couches.items():
+            plein = np.full(w * h, np.nan)
+            plein[inside] = valeurs
+            chemin = f'maps/values/{nom}/{lead:03d}.hkv.gz'
+            (root / 'values' / nom).mkdir(parents=True, exist_ok=True)
+            (Path(output) / chemin).write_bytes(encode_probe(plein, w, h, *CARTE_COUCHES[nom]))
+            probes[nom] = chemin
+        steps.append({'lead_hour': lead, 'valid_time': schema.iso_utc(run_date + timedelta(hours=lead)), 'files': {}, 'probes': probes})
+    index = {'schema_version': 1, 'status': 'ok', 'generated_at': generated, 'run_time': schema.iso_utc(run_date), 'projection': 'EPSG:3857', 'bounds': CARTE,
+             'width': w, 'height': h, 'model': cfg['nom'], 'layers': {}, 'steps': steps}
+    (root / 'index.json').write_text(json.dumps(index, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+    return len(steps)
+
+
 def make_catalog(path, lat, lon, tag):
     payload = json.loads(Path(path).read_text(encoding='utf-8-sig'))
     communes = payload['communes']
@@ -251,6 +308,11 @@ def validate_product(root, leads):
         assert len(d['communes']) == index['departments'][path.stem]['communes']
         count += len(d['communes'])
     assert count == index['coverage']['communes']
+    # Carte du vent en mer : une grille par couche et par échéance (sauf l'heure du calcul, sans rafale).
+    carte = json.loads((root / 'maps/index.json').read_text())
+    assert carte['status'] == 'ok' and len(carte['steps']) == leads - 1
+    for st in carte['steps']:
+        assert set(st['probes']) == set(CARTE_COUCHES) and all((root / f).stat().st_size > 16 for f in st['probes'].values())
     print(f'Contrat v3 vérifié : {count} communes, {len(files)} départements, {total_rows} lignes, 33 colonnes.', flush=True)
 
 
@@ -285,12 +347,22 @@ def build(model, catalog_path, output, repository, force=False):
     for d in catalog.departments.values():
         for p, g in zip(d.points, d.global_point_ids):
             p.append(schema.json_number(altitude[g], True))
+    # Points de la carte du vent en mer, lus dans les mêmes fichiers que ceux des communes (colonnes ajoutées après elles).
+    map_w, map_h, map_nearest, map_inside = map_grid(lat, lon, PAS_CARTE[model], cfg['resolution_km'])
+    n_communes = len(catalog.model_indexes)
+    communes_idx = np.asarray(catalog.model_indexes, dtype=np.int64)
+    extra = np.setdiff1d(map_nearest[map_inside], communes_idx)
+    all_idx = np.concatenate([communes_idx, extra])
+    ordre = np.argsort(all_idx)
+    map_cols = ordre[np.searchsorted(all_idx[ordre], map_nearest[map_inside])]
+    fetch_idx = [int(x) for x in all_idx]
+    print(f'Carte : {map_w}×{map_h}, {int(map_inside.sum())} cellules dans le domaine, {len(extra)} points de grille en plus', flush=True)
     del lat, lon, altitude_all
-    raw = {v: np.full((len(steps), len(catalog.model_indexes)), np.nan) for v in CHAMPS}
+    raw = {v: np.full((len(steps), len(all_idx)), np.nan) for v in CHAMPS}
     starts = [0] * len(steps)
 
     def fetch(v, i, s):
-        return v, i, decode(download(listings[v][run, s]), run, s, v, catalog.model_indexes, grid_size)
+        return v, i, decode(download(listings[v][run, s]), run, s, v, fetch_idx, grid_size)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         jobs = [pool.submit(fetch, v, i, s) for i, s in enumerate(steps) for v in CHAMPS if not (v == 'vmax_10m' and s == 0)]
@@ -307,9 +379,13 @@ def build(model, catalog_path, output, repository, force=False):
                 job.cancel()
             raise
     raw, periods = hourly(raw, starts, steps)
+    carte = {v: raw[v][:, map_cols] for v in ('u_10m', 'v_10m', 'vmax_10m', 'pmsl')}
+    raw = {v: a[:, :n_communes] for v, a in raw.items()}
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     generated = schema.iso_utc(datetime.now(timezone.utc))
+    n_cartes = write_maps(output, cfg, run_date, generated, map_w, map_h, map_inside, carte)
+    del carte
     state = {}
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)
@@ -332,7 +408,7 @@ def build(model, catalog_path, output, repository, force=False):
         'coverage': {'label': 'Départements entièrement couverts par le domaine', 'communes': catalog.commune_count, 'departments': len(catalog.departments)},
         'condition_codes': schema.CONDITION_CODES,
         'diagnostics': {'unavailable': UNAVAILABLE, 'native_steps_hours': steps, 'gust_period_hours': periods, 'note': 'Membre de contrôle de l\'ensemble ICON-CH-EPS. Neige : précipitations neigeuses grande échelle seulement. Humidité calculée depuis la température et le point de rosée. null signifie indisponible.'},
-        'search': {'provider': 'API Découpage administratif', 'endpoint': 'https://geo.api.gouv.fr/communes'}, 'maps': {'status': 'unavailable'},
+        'search': {'provider': 'API Découpage administratif', 'endpoint': 'https://geo.api.gouv.fr/communes'}, 'maps': {'status': 'ok', 'index': 'maps/index.json', 'layers': sorted(CARTE_COUCHES), 'steps': n_cartes, 'bounds': CARTE},
         'departments': department_index, 'total_department_bytes': total,
     }
     (output / 'index.json').write_text(json.dumps(index, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')

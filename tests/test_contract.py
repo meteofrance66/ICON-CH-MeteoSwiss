@@ -31,6 +31,24 @@ class ContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.hourly(raw, [0, 0, 1, 2], steps)
 
+    def test_carte_grille_et_codage_hkv(self):
+        import gzip, struct
+        # Grille ICON factice tous les 0,01° : toutes les cellules du cadre sont dans le domaine, sauf au sud de 42,5 °N.
+        lat, lon = np.meshgrid(np.arange(42.5, 44.2, 0.01), np.arange(1.6, 8.0, 0.01), indexing='ij')
+        w, h, nearest, inside = m.map_grid(lat.ravel(), lon.ravel(), 0.05, 1)
+        self.assertEqual(w, 120)
+        self.assertTrue(30 < h < 60)
+        self.assertFalse(inside[-1])  # coin sud-est, hors domaine
+        self.assertTrue(inside[0])  # coin nord-ouest
+        values = np.full(w * h, np.nan)
+        values[inside] = 42.0
+        b = gzip.decompress(m.encode_probe(values, w, h, 0.0, 150.0))
+        self.assertEqual(b[:4], b'HKV1')
+        self.assertEqual(struct.unpack('<HHff', b[4:16]), (w, h, 0.0, 150.0))
+        data = np.frombuffer(b[16:], dtype='<u2')
+        self.assertEqual(data[-1], 65535)
+        self.assertAlmostEqual(data[0] / 65534 * 150, 42.0, places=2)
+
     def test_humidity_from_dewpoint(self):
         np.testing.assert_allclose(m.humidity(np.array([283.15]), np.array([283.15])), [100], atol=0.01)
         h = m.humidity(np.array([293.15]), np.array([283.15]))[0]
